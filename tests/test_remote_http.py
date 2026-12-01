@@ -35,7 +35,8 @@ def free_port():
 
 def revoke_all_subprocess(state_dir):
     """Run revoke-all the way Sam would: a separate process."""
-    subprocess.run([sys.executable, "-m", "workout.remote_http", "revoke-all", "--state-dir", str(state_dir)],
+    subprocess.run([sys.executable, "-m", "workout.remote_http", "revoke-all", "--state-dir", str(state_dir),
+                    "--mode", "probe"],
                    cwd=ROOT, check=True, capture_output=True)
 
 
@@ -130,7 +131,7 @@ class ServerHarness(unittest.IsolatedAsyncioTestCase):
                     return result.content[0].text
 
     def state_text(self):
-        return (self.state_dir / "oauth-state.json").read_text()
+        return self.provider.store.path.read_text()
 
     def state(self):
         return json.loads(self.state_text())
@@ -161,8 +162,21 @@ class RemoteHTTPTests(ServerHarness):
             self.assertNotIn(value, text)
         stored = self.state()["clients"][client["client_id"]]["client_secret"]
         self.assertTrue(stored.startswith("sha256:"))
-        mode = (self.state_dir / "oauth-state.json").stat().st_mode & 0o777
+        mode = self.provider.store.path.stat().st_mode & 0o777
         self.assertEqual(mode, 0o600)
+
+    async def test_probe_credentials_are_not_valid_for_full_mode(self):
+        client = (await self.register()).json()
+        tokens, _, _ = await self.sign_in(client)
+        state_db = self.state_dir / "workouts.sqlite3"
+        nutrition_db = self.state_dir / "nutrition.sqlite3"
+        for mode in ("disposable", "journal"):
+            _, provider = remote_http.full_server(
+                self.base, self.state_dir, self.redirect_hosts, [],
+                state_db, nutrition_db, state_db, mode=mode,
+            )
+            self.assertIsNone(await provider.get_client(client["client_id"]))
+            self.assertIsNone(await provider.load_access_token(tokens["access_token"]))
 
     async def test_client_secret_is_checked_against_hash(self):
         client = (await self.register()).json()
@@ -342,6 +356,8 @@ class ProbeCommandTests(unittest.TestCase):
             self.assertIn("--disposable or --real-journal", self.serve(temp, *dbs).stderr)
             self.assertIn("--redirect-host", self.serve(temp, *dbs, "--disposable").stderr)
             self.assertIn("probe only", self.serve(temp, *dbs, "--disposable", "--any-https-redirect").stderr)
+            real = self.serve(temp, *dbs, "--real-journal", "--redirect-host", "grok.example")
+            self.assertIn("Real journal database must already exist", real.stderr)
             self.assertFalse(Path(temp, "d").exists())
 
     def test_disposable_refuses_an_existing_journal(self):
@@ -363,7 +379,7 @@ class ProbeCommandTests(unittest.TestCase):
                                 "--clients"], cwd=ROOT, capture_output=True, text=True, check=True)
             self.assertIn("access=0", r.stdout)
             self.assertIn("clients=0", r.stdout)
-            mode = (Path(temp) / "oauth-state.json").stat().st_mode & 0o777
+            mode = (Path(temp) / "journal-oauth-state.json").stat().st_mode & 0o777
             self.assertEqual(mode, 0o600)
 
 

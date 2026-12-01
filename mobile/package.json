@@ -46,6 +46,7 @@
   },
   "private": true,
   "overrides": {
+    "cross-spawn": "7.1.2",
     "@expo/fingerprint": {
       "minimatch": "11.0.9"
     }

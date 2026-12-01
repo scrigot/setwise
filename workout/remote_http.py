@@ -111,10 +111,10 @@ class StateStore:
     """The OAuth state file. Reads are lock-free (writes are atomic renames);
     every change holds an exclusive lock and starts from a fresh read."""
 
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, mode: str):
         self.dir = state_dir
-        self.path = state_dir / "oauth-state.json"
-        self.lock_path = state_dir / "oauth-state.lock"
+        self.path = state_dir / f"{mode}-oauth-state.json"
+        self.lock_path = state_dir / f"{mode}-oauth-state.lock"
 
     def read(self) -> dict:
         try:
@@ -141,10 +141,10 @@ class StateStore:
             os.close(fd)
 
 
-def revoke_all(state_dir: Path, clients: bool = False) -> dict[str, int]:
+def revoke_all(state_dir: Path, clients: bool = False, *, mode: str = "journal") -> dict[str, int]:
     """Delete every sign-in request, code, access and refresh token (and
     optionally every registered client). Takes effect on the next request."""
-    store = StateStore(state_dir)
+    store = StateStore(state_dir, mode)
     with store.change() as state:
         kinds = ("pending", "codes", "access", "refresh") + (("clients",) if clients else ())
         counts = {k: len(state[k]) for k in kinds}
@@ -198,9 +198,9 @@ class PassphraseProvider:
     """OAuth authorization server for a single owner (MCP SDK provider protocol)."""
 
     def __init__(self, public_url: str, state_dir: Path, redirect_hosts: set[str] | None,
-                 consent_text: str):
+                 consent_text: str, *, mode: str):
         self.public_url = public_url.rstrip("/")
-        self.store = StateStore(state_dir)
+        self.store = StateStore(state_dir, mode)
         self.passphrase_file = state_dir / "passphrase.json"
         self.redirect_hosts = redirect_hosts  # None: any https host (probe only)
         self.consent_text = consent_text
@@ -468,7 +468,8 @@ def probe_server(public_url: str, state_dir: Path, redirect_hosts, origins):
     """One harmless tool, no journal access: for reachability and sign-in only."""
     from mcp.server.fastmcp import FastMCP
 
-    provider = PassphraseProvider(public_url, state_dir, redirect_hosts, "to run a harmless test tool (no journal access)")
+    provider = PassphraseProvider(public_url, state_dir, redirect_hosts,
+                                  "to run a harmless test tool (no journal access)", mode="probe")
     server = FastMCP("Setwise probe", **auth_kwargs(public_url, provider, origins))
 
     @server.tool()
@@ -499,7 +500,7 @@ def check_disposable(paths: list[Path]) -> None:
 
 
 def full_server(public_url: str, state_dir: Path, redirect_hosts, origins, workout_db: Path,
-                nutrition_db: Path, history_db: Path):
+                nutrition_db: Path, history_db: Path, *, mode: str = "journal"):
     """The installed Setwise tool set, unchanged, with passphrase OAuth in front.
 
     The server is built by the same create_server the stdio launcher uses; only the
@@ -511,7 +512,7 @@ def full_server(public_url: str, state_dir: Path, redirect_hosts, origins, worko
     from . import mcp_server
 
     provider = PassphraseProvider(public_url, state_dir, redirect_hosts,
-                                  "to read and change your Setwise workouts and nutrition journal")
+                                  "to read and change your Setwise workouts and nutrition journal", mode=mode)
     extra = auth_kwargs(public_url, provider, origins)
 
     def authed(*args, **kwargs):
@@ -552,6 +553,8 @@ def main(argv=None) -> None:
 
     rv = sub.add_parser("revoke-all", help="Sign out every connection immediately.")
     rv.add_argument("--state-dir", type=Path, required=True)
+    rv.add_argument("--mode", choices=("probe", "disposable", "journal"), default="journal",
+                    help="Select which server mode to sign out. Defaults to journal.")
     rv.add_argument("--clients", action="store_true", help="Also forget every registered client.")
 
     sv = sub.add_parser("serve", help="Run the HTTP server on 127.0.0.1.")
@@ -584,7 +587,7 @@ def main(argv=None) -> None:
         print("Saved. Restart the server for it to take effect.")
         return
     if args.command == "revoke-all":
-        counts = revoke_all(args.state_dir, clients=args.clients)
+        counts = revoke_all(args.state_dir, clients=args.clients, mode=args.mode)
         print("Revoked: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
         return
 
@@ -609,8 +612,13 @@ def main(argv=None) -> None:
         dbs = [p.expanduser().resolve() for p in dbs]
         if args.disposable:
             check_disposable(dbs)
+        else:
+            for path in dbs:
+                if not path.is_file():
+                    raise SystemExit(f"Real journal database must already exist: {path}")
         _configure_logging()
-        server, provider = full_server(args.public_url, args.state_dir, redirect_hosts, args.allow_origin, *dbs)
+        server, provider = full_server(args.public_url, args.state_dir, redirect_hosts, args.allow_origin,
+                                       *dbs, mode="disposable" if args.disposable else "journal")
     asyncio.run(serve(build_app(server, provider), args.port))
 
 

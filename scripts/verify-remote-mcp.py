@@ -108,14 +108,18 @@ async def verify_writes(client):
 
 async def main(args, token):
     install = args.install_dir.resolve()
+    app_dir = Path(__file__).resolve().parents[1] if args.checkout else install / "app"
+    python = sys.executable if args.checkout else str(install / "venv/bin/python")
     with TemporaryDirectory(prefix="setwise-mcp-verification-") as temp:
         workouts = str(Path(temp) / "workouts.sqlite3")
         nutrition = str(Path(temp) / "nutrition.sqlite3")
+        stdio_args = ["-m", "workout.mcp_server", "--nutrition-db", nutrition]
+        if not args.checkout:
+            stdio_args.extend(["--history-db", workouts])
         params = StdioServerParameters(
-            command=str(install / "venv/bin/python"),
-            args=["-m", "workout.mcp_server", "--nutrition-db", nutrition,
-                  "--history-db", workouts],
-            cwd=install / "app",
+            command=python,
+            args=stdio_args,
+            cwd=app_dir,
             env={"WORKOUT_DB": workouts, "PYTHONSAFEPATH": "", "PYTHONPATH": ""},
         )
         async with stdio_client(params) as (read, write):
@@ -128,7 +132,8 @@ async def main(args, token):
         with args.snapshot.open("x", encoding="utf-8") as output:
             json.dump(expected, output, indent=2, sort_keys=True)
             output.write("\n")
-    print(f"Deployed stdio: {len(expected)} tools. Disposable write checks passed.")
+    baseline = "Checkout stdio" if args.checkout else "Deployed stdio"
+    print(f"{baseline}: {len(expected)} tools. Disposable write checks passed.")
 
     if args.http_url:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -146,7 +151,9 @@ async def main(args, token):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--install-dir", type=Path, default=Path.home() / ".local/share/setwise")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--checkout", action="store_true", help="Use this checkout as the stdio baseline.")
+    source.add_argument("--install-dir", type=Path, default=Path.home() / ".local/share/setwise")
     parser.add_argument("--snapshot", type=Path, help="Write the baseline catalog to a new JSON file.")
     parser.add_argument("--http-url", help="Compare tools over HTTP. Set SETWISE_VERIFY_BEARER_TOKEN for auth.")
     parser.add_argument(
