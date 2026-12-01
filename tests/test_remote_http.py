@@ -39,7 +39,7 @@ def revoke_all_subprocess(state_dir):
                    cwd=ROOT, check=True, capture_output=True)
 
 
-class RemoteHTTPTests(unittest.IsolatedAsyncioTestCase):
+class ServerHarness(unittest.IsolatedAsyncioTestCase):
     redirect_hosts = {"grok.example"}
 
     async def asyncSetUp(self):
@@ -56,7 +56,7 @@ class RemoteHTTPTests(unittest.IsolatedAsyncioTestCase):
         root.addHandler(self.handler)
         port = free_port()
         self.base = f"http://127.0.0.1:{port}"
-        server, self.provider = remote_http.probe_server(self.base, self.state_dir, self.redirect_hosts, [])
+        server, self.provider = self.make_server()
         app = remote_http.build_app(server, self.provider)
         config = uvicorn.Config(app, host="127.0.0.1", port=port, access_log=False, log_config=None)
         self.server = uvicorn.Server(config)
@@ -75,6 +75,9 @@ class RemoteHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     # -- helpers
+    def make_server(self):
+        return remote_http.probe_server(self.base, self.state_dir, self.redirect_hosts, [])
+
     async def register(self, auth_method="client_secret_post", redirect="https://grok.example/callback"):
         r = await self.http.post("/register", json={
             "redirect_uris": [redirect], "token_endpoint_auth_method": auth_method,
@@ -132,6 +135,8 @@ class RemoteHTTPTests(unittest.IsolatedAsyncioTestCase):
     def state(self):
         return json.loads(self.state_text())
 
+
+class RemoteHTTPTests(ServerHarness):
     # -- tests
     async def test_full_flow_keeps_secrets_out_of_logs_and_state(self):
         client = (await self.register()).json()
@@ -265,16 +270,92 @@ class RemoteHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state()["codes"], {})
 
 
+async def tool_catalog(session):
+    tools = (await session.list_tools()).tools
+    return {t.name: {"inputSchema": t.inputSchema, "outputSchema": t.outputSchema} for t in tools}
+
+
+class FullServerTests(ServerHarness):
+    """Full mode: the real Setwise tools behind the same sign-in, on explicit test databases."""
+
+    def make_server(self):
+        self.db_dir = Path(self.tmp.name) / "db"
+        self.dbs = [self.db_dir / "workouts.sqlite3", self.db_dir / "nutrition.sqlite3",
+                    self.db_dir / "workouts.sqlite3"]
+        remote_http.check_disposable(self.dbs)
+        return remote_http.full_server(self.base, self.state_dir, self.redirect_hosts, [], *self.dbs)
+
+    async def session_call(self, access_token, fn):
+        async with httpx.AsyncClient(headers={"Authorization": f"Bearer {access_token}"}) as http:
+            async with streamable_http_client(f"{self.base}/mcp", http_client=http) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    return await fn(session)
+
+    async def test_same_tools_and_schemas_as_stdio_server(self):
+        from workout.mcp_server import create_server
+        from mcp.shared.memory import create_connected_server_and_client_session
+        with tempfile.TemporaryDirectory() as other:
+            plain = create_server(str(Path(other) / "w.sqlite3"), str(Path(other) / "n.sqlite3"))
+            async with create_connected_server_and_client_session(plain._mcp_server) as local:
+                expected = await tool_catalog(local)
+        client = (await self.register()).json()
+        tokens, _, _ = await self.sign_in(client)
+        actual = await self.session_call(tokens["access_token"], tool_catalog)
+        self.assertGreater(len(expected), 5)
+        self.assertEqual(actual, expected)
+
+    async def test_requires_sign_in(self):
+        r = await self.http.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                                 headers={"accept": "application/json, text/event-stream"})
+        self.assertEqual(r.status_code, 401)
+
+    async def test_writes_land_in_the_named_database_only(self):
+        client = (await self.register()).json()
+        tokens, _, _ = await self.sign_in(client)
+
+        async def start(session):
+            r = await session.call_tool("start_session", {"request_id": "http-test-0001", "title": "HTTP test"})
+            self.assertFalse(r.isError, r.content)
+            r = await session.call_tool("workout_state", {})
+            return r.structuredContent or json.loads(r.content[0].text)
+
+        state = await self.session_call(tokens["access_token"], start)
+        self.assertEqual(state["active_session"]["title"], "HTTP test")
+        from workout.store import Store
+        self.assertEqual(Store(str(self.dbs[0])).state()["active_session"]["title"], "HTTP test")
+        self.assertTrue((self.db_dir / remote_http.DISPOSABLE_MARKER).exists())
+
+
 class ProbeCommandTests(unittest.TestCase):
-    def test_serve_refuses_full_mode_and_missing_passphrase(self):
+    def serve(self, temp, *extra):
+        cmd = [sys.executable, "-m", "workout.remote_http", "serve", "--state-dir", temp,
+               "--public-url", "https://example.test:8443", *extra]
+        return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=30)
+
+    def test_serve_refuses_unsafe_full_mode_and_missing_passphrase(self):
         with tempfile.TemporaryDirectory() as temp:
-            cmd = [sys.executable, "-m", "workout.remote_http", "serve", "--state-dir", temp,
-                   "--public-url", "https://example.test:8443"]
-            r = subprocess.run(cmd + ["--probe"], cwd=ROOT, capture_output=True, text=True)
-            self.assertIn("No passphrase", r.stderr)
+            self.assertIn("No passphrase", self.serve(temp, "--probe").stderr)
             remote_http.write_passphrase(Path(temp) / "passphrase.json", PASSPHRASE)
-            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-            self.assertIn("Only --probe", r.stderr)
+            self.assertIn("needs --workout-db", self.serve(temp).stderr)
+            dbs = ["--workout-db", f"{temp}/d/w", "--nutrition-db", f"{temp}/d/n", "--history-db", f"{temp}/d/w"]
+            self.assertIn("--disposable or --real-journal", self.serve(temp, *dbs).stderr)
+            self.assertIn("--redirect-host", self.serve(temp, *dbs, "--disposable").stderr)
+            self.assertIn("probe only", self.serve(temp, *dbs, "--disposable", "--any-https-redirect").stderr)
+            self.assertFalse(Path(temp, "d").exists())
+
+    def test_disposable_refuses_an_existing_journal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            real = Path(temp) / "real"
+            real.mkdir()
+            (real / "workouts.sqlite3").write_bytes(b"journal")
+            with self.assertRaises(SystemExit):
+                remote_http.check_disposable([real / "workouts.sqlite3", real / "n.sqlite3"])
+            self.assertFalse((real / remote_http.DISPOSABLE_MARKER).exists())
+            fresh = [Path(temp) / "test" / "w.sqlite3", Path(temp) / "test" / "n.sqlite3"]
+            remote_http.check_disposable(fresh)
+            fresh[0].write_bytes(b"x")
+            remote_http.check_disposable(fresh)  # restart of a disposable folder is fine
 
     def test_revoke_all_command_reports_counts(self):
         with tempfile.TemporaryDirectory() as temp:

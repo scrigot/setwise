@@ -479,6 +479,55 @@ def probe_server(public_url: str, state_dir: Path, redirect_hosts, origins):
     return server, provider
 
 
+DISPOSABLE_MARKER = ".setwise-disposable"
+
+
+def check_disposable(paths: list[Path]) -> None:
+    """Refuse a database that already exists unless its folder was created as disposable.
+
+    A fresh folder gets a marker on first use, so restarts keep working, while a real
+    journal folder (existing files, no marker) is never opened in disposable mode.
+    """
+    for path in paths:
+        marker = path.parent / DISPOSABLE_MARKER
+        if marker.exists():
+            continue
+        if any(p.exists() for p in paths if p.parent == path.parent):
+            raise SystemExit(f"{path.parent} holds existing databases and is not marked disposable; refusing.")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        marker.write_text("Created by remote_http --disposable. Safe to delete.\n")
+
+
+def full_server(public_url: str, state_dir: Path, redirect_hosts, origins, workout_db: Path,
+                nutrition_db: Path, history_db: Path):
+    """The installed Setwise tool set, unchanged, with passphrase OAuth in front.
+
+    The server is built by the same create_server the stdio launcher uses; only the
+    FastMCP constructor is wrapped to add the auth and transport settings, so tool
+    names, schemas and behaviour are the stdio server's own.
+    """
+    import inspect
+    from mcp.server.fastmcp import FastMCP
+    from . import mcp_server
+
+    provider = PassphraseProvider(public_url, state_dir, redirect_hosts,
+                                  "to read and change your Setwise workouts and nutrition journal")
+    extra = auth_kwargs(public_url, provider, origins)
+
+    def authed(*args, **kwargs):
+        return FastMCP(*args, **kwargs, **extra)
+
+    kwargs = {"db_path": str(workout_db), "nutrition_db_path": str(nutrition_db)}
+    if "history_db_path" in inspect.signature(mcp_server.create_server).parameters:
+        kwargs["history_db_path"] = str(history_db)
+    os.environ["WORKOUT_DB"] = str(workout_db)  # nothing may fall back to a default journal
+    with mock.patch.object(mcp_server, "FastMCP", authed):
+        server = mcp_server.create_server(**kwargs)
+    if getattr(server, "_auth_server_provider", None) is not provider:
+        raise RuntimeError("Auth was not attached to the Setwise server; refusing to serve.")
+    return server, provider
+
+
 async def serve(app, port: int) -> None:
     import uvicorn
 
@@ -514,6 +563,14 @@ def main(argv=None) -> None:
     sv.add_argument("--any-https-redirect", action="store_true",
                     help="Probe only: accept any https redirect host and log it.")
     sv.add_argument("--allow-origin", action="append", default=[], help="Extra allowed Origin (repeatable).")
+    sv.add_argument("--workout-db", type=Path, help="Full mode: workout journal path (required).")
+    sv.add_argument("--nutrition-db", type=Path, help="Full mode: nutrition journal path (required).")
+    sv.add_argument("--history-db", type=Path, help="Full mode: history journal path (required).")
+    mode = sv.add_mutually_exclusive_group()
+    mode.add_argument("--disposable", action="store_true",
+                      help="Full mode on test databases: refuses any existing journal not created as disposable.")
+    mode.add_argument("--real-journal", action="store_true",
+                      help="Full mode on the owner's real journal. Use only after the disposable checks pass.")
 
     args = parser.parse_args(argv)
     if args.command == "set-passphrase":
@@ -535,13 +592,25 @@ def main(argv=None) -> None:
         raise SystemExit("--public-url must be the https:// address clients use.")
     if not (args.state_dir / "passphrase.json").exists():
         raise SystemExit("No passphrase yet. Run set-passphrase first.")
-    if not args.probe:
-        raise SystemExit("Only --probe is available in this build.")
     if args.any_https_redirect and not args.probe:
         raise SystemExit("--any-https-redirect is for the probe only.")
     redirect_hosts = None if args.any_https_redirect else set(args.redirect_host)
-    _configure_logging()
-    server, provider = probe_server(args.public_url, args.state_dir, redirect_hosts, args.allow_origin)
+    if args.probe:
+        _configure_logging()
+        server, provider = probe_server(args.public_url, args.state_dir, redirect_hosts, args.allow_origin)
+    else:
+        dbs = [args.workout_db, args.nutrition_db, args.history_db]
+        if not all(dbs):
+            raise SystemExit("Full mode needs --workout-db, --nutrition-db and --history-db.")
+        if not (args.disposable or args.real_journal):
+            raise SystemExit("Full mode needs --disposable or --real-journal.")
+        if not redirect_hosts:
+            raise SystemExit("Full mode needs at least one --redirect-host.")
+        dbs = [p.expanduser().resolve() for p in dbs]
+        if args.disposable:
+            check_disposable(dbs)
+        _configure_logging()
+        server, provider = full_server(args.public_url, args.state_dir, redirect_hosts, args.allow_origin, *dbs)
     asyncio.run(serve(build_app(server, provider), args.port))
 
 
